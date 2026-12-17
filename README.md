@@ -63,6 +63,8 @@ The PHY uses an 8-symbol preamble and private sync word `0x12` (commonly represe
 
 Received packets are logged with CRC status, coding rate, estimated frequency offset, decoded payload bytes in hexadecimal (`RAW`), and decoded text. On CRC failure, the log also shows the received and calculated CRC values. The `RAW` field is the decoded payload, not raw I/Q samples.
 
+The RX waterfall shows a live spectrum beside the packet log and grows or shrinks with the window. The horizontal axis is frequency offset from the configured receive frequency, with a span of twice the selected bandwidth; newer samples appear at the top. Colors indicate relative power per FFT bin, not calibrated RF power. The display pauses when RX stops or while transmitting, and resets when RX starts again.
+
 ## Self-test
 
 Run the built-in software loopback test without SDR hardware:

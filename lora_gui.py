@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
 """Simple LoRa TX/RX GUI. TX: HackRF. RX: HackRF or RTL-SDR. SF7-12, explicit header.
 Needs: numpy, scipy, and hackrf_transfer / rtl_sdr on PATH."""
-import os, queue, shutil, subprocess, sys, tempfile, threading
+import math, os, queue, shutil, subprocess, sys, tempfile, threading
 import numpy as np
 from scipy.signal import firwin, lfilter, resample_poly
 
 OS = 2                # baseband samples per chip
 OFFSET = 300_000      # tune away from the signal to avoid the DC spike
 RATE = {"hackrf": 2_000_000, "rtlsdr": 1_000_000}
+WATERFALL_BINS = 256
+WATERFALL_HEIGHT = 200
+WATERFALL_WINDOW = np.hanning(WATERFALL_BINS)
+
+def waterfall_spectrum(samples):
+    frames = samples[:WATERFALL_BINS * 8]
+    frames = frames[:len(frames) // WATERFALL_BINS * WATERFALL_BINS]
+    if not len(frames):
+        raise ValueError("not enough samples for a waterfall spectrum")
+    frames = frames.reshape(-1, WATERFALL_BINS)
+    spectrum = np.fft.fftshift(np.fft.fft(frames * WATERFALL_WINDOW, axis=1), axes=1)
+    power = np.mean(np.abs(spectrum) ** 2, axis=0) / np.sum(WATERFALL_WINDOW) ** 2
+    return 10 * np.log10(np.maximum(power, 1e-12))
 
 def resolve_program(program):
     found = shutil.which(program)
@@ -205,7 +218,7 @@ def demodulate(x, sf, bw):
     return None, max(0, len(x) - 8 * L), None
 
 # ---------- radio ----------
-def receive(proc, dev, sf, bw, out):
+def receive(proc, dev, sf, bw, out, waterfall_out):
     fs = RATE[dev]
     dec, n = fs // (bw * OS), fs // 10
     mix = np.exp(-2j * np.pi * OFFSET * np.arange(n) / fs).astype(np.complex64)
@@ -222,7 +235,12 @@ def receive(proc, dev, sf, bw, out):
             else:
                 a = np.frombuffer(raw, np.int8).astype(np.float32) / 128
             y, zi = lfilter(taps, 1, (a[0::2] + 1j * a[1::2]) * mix, zi=zi)
-            buf = np.concatenate([buf, y[::dec].astype(np.complex64)])
+            baseband = y[::dec].astype(np.complex64)
+            try:
+                waterfall_out.put_nowait((proc, waterfall_spectrum(baseband)))
+            except queue.Full:
+                pass  # Drop display frames rather than delay packet decoding.
+            buf = np.concatenate([buf, baseband])
             while True:
                 msg, used, received_text = demodulate(buf, sf, bw)
                 buf = buf[used:]
@@ -279,7 +297,7 @@ def gui():
 
     root = tk.Tk()
     root.title("LoRa SDR")
-    root.geometry("1000x760")
+    root.geometry("1100x850")
     root.minsize(840, 640)
     colors = {
         "background": "#0B1220",
@@ -331,6 +349,7 @@ def gui():
     style.configure("Secondary.TButton", background=colors["panel_alt"], foreground=colors["text"])
 
     out, state = queue.Queue(), {"rx": None, "tx": False}
+    waterfall_out = queue.Queue(maxsize=1)
     last_received = {"text": None}
     status_text = tk.StringVar(value="IDLE")
     main = ttk.Frame(root, padding=(20, 16))
@@ -407,23 +426,81 @@ def gui():
     ttk.Label(tx_card, text="UTF-8 payload, 1–255 bytes", style="Muted.TLabel").pack(
         anchor="w", padx=6, pady=(0, 5))
 
-    log_card = ttk.LabelFrame(main, text="ACTIVITY & RECEIVED PACKETS")
-    log_card.pack(fill="both", expand=True)
+    activity = ttk.Frame(main)
+    activity.pack(fill="both", expand=True)
+    activity.columnconfigure(0, weight=1, uniform="activity")
+    activity.columnconfigure(1, weight=1, uniform="activity")
+    activity.rowconfigure(0, weight=1)
+    log_card = ttk.LabelFrame(activity, text="ACTIVITY & RECEIVED PACKETS")
+    log_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
     log_toolbar = ttk.Frame(log_card, style="Card.TFrame")
     log_toolbar.pack(fill="x", padx=5, pady=(0, 8))
-    ttk.Label(log_toolbar, text="Decoded text, raw payload bytes, CRC, and radio status",
-              style="Muted.TLabel").pack(side="left")
     ttk.Button(log_toolbar, text="Copy RX text", command=lambda: copy_received(),
-               style="Secondary.TButton").pack(side="right", padx=(6, 0))
+               style="Secondary.TButton").pack(side="left", padx=(0, 6))
     ttk.Button(log_toolbar, text="Clear log", command=lambda: clear_log(),
-               style="Secondary.TButton").pack(side="right")
+               style="Secondary.TButton").pack(side="left")
     log = scrolledtext.ScrolledText(
-        log_card, width=80, height=14, wrap="word", exportselection=False,
+        log_card, width=36, height=14, wrap="word", exportselection=False,
         background=colors["input"], foreground=colors["text"], insertbackground=colors["accent"],
         selectbackground=colors["accent"], selectforeground=colors["accent_text"],
         font=("Consolas", 10), relief="flat", borderwidth=0, padx=12, pady=10,
         highlightthickness=1, highlightbackground=colors["border"], highlightcolor=colors["accent"])
     log.pack(fill="both", expand=True, padx=5, pady=(0, 5))
+
+    waterfall_card = ttk.LabelFrame(activity, text="RX WATERFALL")
+    waterfall_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+    waterfall_info = tk.StringVar(value="Start RX to display the spectrum")
+    ttk.Label(waterfall_card, textvariable=waterfall_info, style="CardMuted.TLabel").pack(pady=(0, 8))
+    waterfall_image = tk.PhotoImage(width=WATERFALL_BINS, height=WATERFALL_HEIGHT)
+    waterfall_image.put("#071523", to=(0, 0, WATERFALL_BINS, WATERFALL_HEIGHT))
+    waterfall_canvas = tk.Canvas(waterfall_card, width=360, height=WATERFALL_HEIGHT,
+                                 background=colors["input"], highlightthickness=0)
+    waterfall_canvas.pack(fill="both", expand=True)
+    waterfall_item = waterfall_canvas.create_image(0, 0, image=waterfall_image, anchor="nw")
+    waterfall_axis = ttk.Frame(waterfall_card, style="Card.TFrame")
+    waterfall_axis.pack(fill="x", pady=(6, 0))
+    for column in range(3):
+        waterfall_axis.columnconfigure(column, weight=1, uniform="frequency")
+    axis_left = tk.StringVar(value="− kHz")
+    axis_right = tk.StringVar(value="+ kHz")
+    ttk.Label(waterfall_axis, textvariable=axis_left, style="CardMuted.TLabel").grid(row=0, column=0, sticky="w")
+    ttk.Label(waterfall_axis, text="0 kHz", style="CardMuted.TLabel").grid(row=0, column=1)
+    ttk.Label(waterfall_axis, textvariable=axis_right, style="CardMuted.TLabel").grid(row=0, column=2, sticky="e")
+    ttk.Label(waterfall_card, text="Frequency offset · newer at top · color: -100 to -10 dBFS/bin",
+              style="CardMuted.TLabel").pack(pady=(3, 0))
+    palette = [
+        "#{:02x}{:02x}{:02x}".format(
+            int(np.interp(i, [0, 85, 170, 255], [3, 12, 35, 255])),
+            int(np.interp(i, [0, 85, 170, 255], [10, 70, 205, 244])),
+            int(np.interp(i, [0, 85, 170, 255], [24, 145, 180, 160])))
+        for i in range(256)
+    ]
+
+    def resize_waterfall(event):
+        nonlocal waterfall_image
+        width, height = max(1, event.width), max(1, event.height)
+        old_width, old_height = waterfall_image.width(), waterfall_image.height()
+        if (width, height) == (old_width, old_height):
+            return
+        resized = tk.PhotoImage(width=width, height=height)
+        resized.put("#071523", to=(0, 0, width, height))
+        scale = math.gcd(width, old_width)
+        resized.tk.call(str(resized), "copy", str(waterfall_image),
+                        "-from", 0, 0, old_width, min(old_height, height),
+                        "-zoom", width // scale, 1, "-subsample", old_width // scale, 1)
+        waterfall_canvas.itemconfigure(waterfall_item, image=resized)
+        waterfall_image = resized
+
+    waterfall_canvas.bind("<Configure>", resize_waterfall)
+
+    def draw_waterfall(spectrum):
+        width, height = waterfall_image.width(), waterfall_image.height()
+        levels = np.clip((spectrum + 100) * (255 / 90), 0, 255).astype(np.uint8)
+        levels = levels[np.arange(width) * WATERFALL_BINS // width]
+        if height > 1:
+            waterfall_image.tk.call(str(waterfall_image), "copy", str(waterfall_image),
+                                    "-from", 0, 0, width, height - 1, "-to", 0, 1)
+        waterfall_image.put("{" + " ".join(palette[level] for level in levels) + "}", to=(0, 0))
 
     def say(s):
         log.insert("end", s + "\n")
@@ -459,6 +536,7 @@ def gui():
             state["rx"].terminate()
             state["rx"].wait()
             state["rx"] = None
+        waterfall_info.set("RX stopped · waterfall paused")
         button.config(text="Start RX")
         set_status("IDLE")
 
@@ -485,7 +563,12 @@ def gui():
         except Exception as e:
             set_status("ERROR")
             return say(f"Error: {e}")
-        threading.Thread(target=receive, args=(state["rx"], dev, sf, bw, out), daemon=True).start()
+        waterfall_image.put("#071523", to=(0, 0, waterfall_image.width(), waterfall_image.height()))
+        waterfall_info.set(f"Center: {freq / 1e6:.6f} MHz · span: {2 * bw / 1000:g} kHz")
+        axis_left.set(f"−{bw / 1000:g} kHz")
+        axis_right.set(f"+{bw / 1000:g} kHz")
+        threading.Thread(target=receive, args=(state["rx"], dev, sf, bw, out, waterfall_out),
+                         daemon=True).start()
         set_status("RECEIVING")
         button.config(text="Stop RX")
         say(f"Listening on {freq / 1e6} MHz, SF{sf}, {bw // 1000} kHz")
@@ -531,6 +614,7 @@ def gui():
                 _, proc, returncode, error_text = item
                 if state["rx"] is proc:
                     state["rx"] = None
+                    waterfall_info.set("RX stopped · waterfall paused")
                     button.config(text="Start RX")
                     message = error_text[-1000:] or (
                         f"Receiver process stopped unexpectedly (exit code {returncode}). "
@@ -538,6 +622,13 @@ def gui():
                     warn_rx(message)
             else:
                 say(item)
+        try:
+            proc, spectrum = waterfall_out.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            if proc is state["rx"]:
+                draw_waterfall(spectrum)
         root.after(100, poll)
 
     poll()
